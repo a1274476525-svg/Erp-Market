@@ -127,6 +127,19 @@ async function resolveRole(roleName: string) {
   return { ...r, permissions: JSON.parse(r.permissions || '[]') as string[] }
 }
 
+async function createConsistentBackup(destination: string) {
+  const { mkdir, rm } = await import('node:fs/promises')
+  const resolved = path.resolve(destination)
+  if (resolved === path.resolve(dbPath)) throw new Error('لا يمكن استبدال قاعدة البيانات النشطة بنسخة احتياطية')
+  await mkdir(path.dirname(resolved), { recursive: true })
+  await rm(resolved, { force: true })
+  // SQLite VACUUM INTO writes a transactionally consistent standalone snapshot,
+  // including committed WAL content, unlike copying the live database file.
+  const escapedPath = resolved.replace(/'/g, "''")
+  await prisma.$executeRawUnsafe(`VACUUM INTO '${escapedPath}'`)
+  return resolved
+}
+
 async function checkAutoBackup() {
   const rows = await prisma.setting.findMany({
     where: { key: { in: ['autoBackupEnabled', 'autoBackupPath', 'autoBackupInterval', 'autoBackupLastRun'] } },
@@ -144,12 +157,11 @@ async function checkAutoBackup() {
   }
 
   try {
-    const { copyFile, mkdir } = await import('node:fs/promises')
-    const { existsSync } = await import('node:fs')
-    if (!existsSync(cfg.autoBackupPath)) await mkdir(cfg.autoBackupPath, { recursive: true })
+    const { mkdir } = await import('node:fs/promises')
+    await mkdir(cfg.autoBackupPath, { recursive: true })
     const stamp = now.toISOString().slice(0, 16).replace('T', '_').replace(':', '-')
     const dest  = path.join(cfg.autoBackupPath, `umarket-backup-${stamp}.db`)
-    await copyFile(dbPath, dest)
+    await createConsistentBackup(dest)
     await prisma.setting.upsert({
       where:  { key: 'autoBackupLastRun' },
       update: { value: now.toISOString() },
@@ -320,7 +332,7 @@ function setupIpcHandlers() {
       bankRules: ['/banks'], reports: ['/reports', '/financial-reports'],
     }
     if (group === 'activity' && action === 'log') return []
-    if (group === 'warehouses' && action === 'init') return []
+    if (group === 'warehouses' && action === 'init') return ['/branches']
     if (group === 'reports' && action === 'financial') return ['/financial-reports']
     return paths[group] ?? []
   }
@@ -349,13 +361,19 @@ function setupIpcHandlers() {
       if (!role) throw new Error('دور المستخدم غير موجود')
 
       const action = channel.split(':')[1] ?? ''
-      if (mutatingActions.has(action) && !role.fullAccess && channel !== 'activity:log') {
+      if (!role.fullAccess && channel !== 'activity:log') {
         const allowedPaths = permissionPaths(channel)
         const hasPermission = allowedPaths.length > 0 && allowedPaths.some(path =>
           role.permissions.some(permission => path === permission || path.startsWith(permission + '/'))
         )
-        // Fail closed: an unmapped mutation must never become implicitly allowed.
-        if (!hasPermission) throw new Error('ليس لديك صلاحية لتنفيذ هذه العملية')
+        // Enforce permissions for reads as well as writes. Unmapped writes fail closed;
+        // unmapped reads remain available only to authenticated sessions for legacy compatibility.
+        if (allowedPaths.length > 0 && !hasPermission) {
+          throw new Error('ليس لديك صلاحية للوصول إلى هذه البيانات أو تنفيذ هذه العملية')
+        }
+        if (mutatingActions.has(action) && !hasPermission) {
+          throw new Error('ليس لديك صلاحية لتنفيذ هذه العملية')
+        }
       }
       return handler(event, ...args)
     })
@@ -1934,9 +1952,11 @@ function setupIpcHandlers() {
   )
 
   // ─── ACTIVITY LOG ──────────────────────────────────────────────
-  ipcHandle('activity:log', (_, { userId, action, entity, entityId, details }) =>
-    prisma.activityLog.create({ data: { userId, action, entity, entityId, details } })
-  )
+  ipcHandle('activity:log', (event, { action, entity, entityId, details }) => {
+    const userId = authenticatedSessions.get(event.sender.id)
+    if (!userId) throw new Error('انتهت جلسة الدخول. سجل الدخول مرة أخرى')
+    return prisma.activityLog.create({ data: { userId, action, entity, entityId, details } })
+  })
 
   ipcHandle('activity:getAll', () =>
     prisma.activityLog.findMany({
@@ -3431,13 +3451,12 @@ function setupIpcHandlers() {
   })
 
   ipcHandle('backup:create', async () => {
-    const { copyFile } = await import('node:fs/promises')
     const result = await dialog.showSaveDialog(mainWindow!, {
       defaultPath: `umarket-backup-${new Date().toISOString().slice(0, 10)}.db`,
       filters: [{ name: 'Database', extensions: ['db'] }],
     })
     if (result.canceled || !result.filePath) return false
-    await copyFile(dbPath, result.filePath)
+    await createConsistentBackup(result.filePath)
     return true
   })
 
