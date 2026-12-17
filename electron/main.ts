@@ -128,16 +128,24 @@ async function resolveRole(roleName: string) {
 }
 
 async function createConsistentBackup(destination: string) {
-  const { mkdir, rm } = await import('node:fs/promises')
+  const { mkdir, rename, rm } = await import('node:fs/promises')
   const resolved = path.resolve(destination)
   if (resolved === path.resolve(dbPath)) throw new Error('لا يمكن استبدال قاعدة البيانات النشطة بنسخة احتياطية')
   await mkdir(path.dirname(resolved), { recursive: true })
-  await rm(resolved, { force: true })
-  // SQLite VACUUM INTO writes a transactionally consistent standalone snapshot,
-  // including committed WAL content, unlike copying the live database file.
-  const escapedPath = resolved.replace(/'/g, "''")
-  await prisma.$executeRawUnsafe(`VACUUM INTO '${escapedPath}'`)
-  return resolved
+  // Build the snapshot beside the destination first. Never remove a known-good
+  // previous backup until SQLite has successfully produced the replacement.
+  const temporary = `${resolved}.tmp-${process.pid}-${Date.now()}`
+  try {
+    // SQLite VACUUM INTO writes a transactionally consistent standalone snapshot,
+    // including committed WAL content, unlike copying the live database file.
+    const escapedPath = temporary.replace(/'/g, "''")
+    await prisma.$executeRawUnsafe(`VACUUM INTO '${escapedPath}'`)
+    await rename(temporary, resolved)
+    return resolved
+  } catch (error) {
+    await rm(temporary, { force: true }).catch(() => undefined)
+    throw error
+  }
 }
 
 async function checkAutoBackup() {
