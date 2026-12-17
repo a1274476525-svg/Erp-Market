@@ -309,7 +309,7 @@ const STANDARD_ACCOUNTS: { code: string; name: string; type: string; nb: string;
 ]
 
 function setupIpcHandlers() {
-  const publicChannels = new Set(['auth:listUsers', 'auth:login', 'auth:logout', 'settings:getAll'])
+  const publicChannels = new Set(['auth:listUsers', 'auth:login', 'auth:logout'])
   const mutatingActions = new Set([
     'create', 'update', 'delete', 'addPoints', 'toggle', 'adjust', 'waste', 'convertUnit',
     'voidOrder', 'createReturn', 'saveDraft', 'updateDraft', 'deleteDraft', 'confirmDraft',
