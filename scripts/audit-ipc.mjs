@@ -3,8 +3,8 @@ import { resolve } from 'node:path'
 
 const preload = readFileSync(resolve('electron/preload.ts'), 'utf8')
 const main = readFileSync(resolve('electron/main.ts'), 'utf8')
-const invoked = [...preload.matchAll(/ipcRenderer\\.invoke\\(\\s*['"]([^'"]+)['"]/g)].map((match) => match[1])
-const handled = [...main.matchAll(/ipcHandle\\(\\s*['"]([^'"]+)['"]/g)].map((match) => match[1])
+const invoked = [...preload.matchAll(/ipcRenderer\.invoke\(\s*['"]([^'"]+)['"]/g)].map((match) => match[1])
+const handled = [...main.matchAll(/ipcHandle\(\s*['"]([^'"]+)['"]/g)].map((match) => match[1])
 const unique = (values) => [...new Set(values)]
 const missingHandlers = unique(invoked).filter((channel) => !handled.includes(channel))
 const unexposedHandlers = unique(handled).filter((channel) => !invoked.includes(channel))
