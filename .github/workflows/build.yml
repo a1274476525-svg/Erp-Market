@@ -29,6 +29,8 @@ jobs:
         run: npx prisma generate
         env:
           DATABASE_URL: file:./umarket.db
+      - name: Audit IPC surface and security invariants
+        run: npm run test:ipc
       - name: Type-check and build renderer and Electron
         run: npm run build
         env:
