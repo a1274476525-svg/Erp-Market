@@ -127,6 +127,27 @@ async function resolveRole(roleName: string) {
   return { ...r, permissions: JSON.parse(r.permissions || '[]') as string[] }
 }
 
+async function createConsistentBackup(destination: string) {
+  const { mkdir, rename, rm } = await import('node:fs/promises')
+  const resolved = path.resolve(destination)
+  if (resolved === path.resolve(dbPath)) throw new Error('لا يمكن استبدال قاعدة البيانات النشطة بنسخة احتياطية')
+  await mkdir(path.dirname(resolved), { recursive: true })
+  // Build the snapshot beside the destination first. Never remove a known-good
+  // previous backup until SQLite has successfully produced the replacement.
+  const temporary = `${resolved}.tmp-${process.pid}-${Date.now()}`
+  try {
+    // SQLite VACUUM INTO writes a transactionally consistent standalone snapshot,
+    // including committed WAL content, unlike copying the live database file.
+    const escapedPath = temporary.replace(/'/g, "''")
+    await prisma.$executeRawUnsafe(`VACUUM INTO '${escapedPath}'`)
+    await rename(temporary, resolved)
+    return resolved
+  } catch (error) {
+    await rm(temporary, { force: true }).catch(() => undefined)
+    throw error
+  }
+}
+
 async function checkAutoBackup() {
   const rows = await prisma.setting.findMany({
     where: { key: { in: ['autoBackupEnabled', 'autoBackupPath', 'autoBackupInterval', 'autoBackupLastRun'] } },
@@ -144,12 +165,11 @@ async function checkAutoBackup() {
   }
 
   try {
-    const { copyFile, mkdir } = await import('node:fs/promises')
-    const { existsSync } = await import('node:fs')
-    if (!existsSync(cfg.autoBackupPath)) await mkdir(cfg.autoBackupPath, { recursive: true })
+    const { mkdir } = await import('node:fs/promises')
+    await mkdir(cfg.autoBackupPath, { recursive: true })
     const stamp = now.toISOString().slice(0, 16).replace('T', '_').replace(':', '-')
     const dest  = path.join(cfg.autoBackupPath, `umarket-backup-${stamp}.db`)
-    await copyFile(dbPath, dest)
+    await createConsistentBackup(dest)
     await prisma.setting.upsert({
       where:  { key: 'autoBackupLastRun' },
       update: { value: now.toISOString() },
@@ -289,7 +309,7 @@ const STANDARD_ACCOUNTS: { code: string; name: string; type: string; nb: string;
 ]
 
 function setupIpcHandlers() {
-  const publicChannels = new Set(['auth:listUsers', 'auth:login', 'auth:logout', 'settings:getAll'])
+  const publicChannels = new Set(['auth:listUsers', 'auth:login', 'auth:logout'])
   const mutatingActions = new Set([
     'create', 'update', 'delete', 'addPoints', 'toggle', 'adjust', 'waste', 'convertUnit',
     'voidOrder', 'createReturn', 'saveDraft', 'updateDraft', 'deleteDraft', 'confirmDraft',
@@ -320,7 +340,7 @@ function setupIpcHandlers() {
       bankRules: ['/banks'], reports: ['/reports', '/financial-reports'],
     }
     if (group === 'activity' && action === 'log') return []
-    if (group === 'warehouses' && action === 'init') return []
+    if (group === 'warehouses' && action === 'init') return ['/branches']
     if (group === 'reports' && action === 'financial') return ['/financial-reports']
     return paths[group] ?? []
   }
@@ -349,13 +369,19 @@ function setupIpcHandlers() {
       if (!role) throw new Error('دور المستخدم غير موجود')
 
       const action = channel.split(':')[1] ?? ''
-      if (mutatingActions.has(action) && !role.fullAccess && channel !== 'activity:log') {
+      if (!role.fullAccess && channel !== 'activity:log') {
         const allowedPaths = permissionPaths(channel)
-        const hasPermission = allowedPaths.length > 0 && allowedPaths.some(path =>
+        // Fail closed for every unmapped channel, including reads. This prevents a
+        // newly-added IPC handler from becoming accessible by default.
+        if (allowedPaths.length === 0) {
+          throw new Error('لا توجد صلاحية معرفة لهذه العملية')
+        }
+        const hasPermission = allowedPaths.some(path =>
           role.permissions.some(permission => path === permission || path.startsWith(permission + '/'))
         )
-        // Fail closed: an unmapped mutation must never become implicitly allowed.
-        if (!hasPermission) throw new Error('ليس لديك صلاحية لتنفيذ هذه العملية')
+        if (!hasPermission) {
+          throw new Error('ليس لديك صلاحية للوصول إلى هذه البيانات أو تنفيذ هذه العملية')
+        }
       }
       return handler(event, ...args)
     })
@@ -1934,9 +1960,11 @@ function setupIpcHandlers() {
   )
 
   // ─── ACTIVITY LOG ──────────────────────────────────────────────
-  ipcHandle('activity:log', (_, { userId, action, entity, entityId, details }) =>
-    prisma.activityLog.create({ data: { userId, action, entity, entityId, details } })
-  )
+  ipcHandle('activity:log', (event, { action, entity, entityId, details }) => {
+    const userId = authenticatedSessions.get(event.sender.id)
+    if (!userId) throw new Error('انتهت جلسة الدخول. سجل الدخول مرة أخرى')
+    return prisma.activityLog.create({ data: { userId, action, entity, entityId, details } })
+  })
 
   ipcHandle('activity:getAll', () =>
     prisma.activityLog.findMany({
@@ -3431,13 +3459,12 @@ function setupIpcHandlers() {
   })
 
   ipcHandle('backup:create', async () => {
-    const { copyFile } = await import('node:fs/promises')
     const result = await dialog.showSaveDialog(mainWindow!, {
       defaultPath: `umarket-backup-${new Date().toISOString().slice(0, 10)}.db`,
       filters: [{ name: 'Database', extensions: ['db'] }],
     })
     if (result.canceled || !result.filePath) return false
-    await copyFile(dbPath, result.filePath)
+    await createConsistentBackup(result.filePath)
     return true
   })
 
