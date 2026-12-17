@@ -371,16 +371,16 @@ function setupIpcHandlers() {
       const action = channel.split(':')[1] ?? ''
       if (!role.fullAccess && channel !== 'activity:log') {
         const allowedPaths = permissionPaths(channel)
-        const hasPermission = allowedPaths.length > 0 && allowedPaths.some(path =>
+        // Fail closed for every unmapped channel, including reads. This prevents a
+        // newly-added IPC handler from becoming accessible by default.
+        if (allowedPaths.length === 0) {
+          throw new Error('لا توجد صلاحية معرفة لهذه العملية')
+        }
+        const hasPermission = allowedPaths.some(path =>
           role.permissions.some(permission => path === permission || path.startsWith(permission + '/'))
         )
-        // Enforce permissions for reads as well as writes. Unmapped writes fail closed;
-        // unmapped reads remain available only to authenticated sessions for legacy compatibility.
-        if (allowedPaths.length > 0 && !hasPermission) {
+        if (!hasPermission) {
           throw new Error('ليس لديك صلاحية للوصول إلى هذه البيانات أو تنفيذ هذه العملية')
-        }
-        if (mutatingActions.has(action) && !hasPermission) {
-          throw new Error('ليس لديك صلاحية لتنفيذ هذه العملية')
         }
       }
       return handler(event, ...args)
